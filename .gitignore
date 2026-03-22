@@ -1,0 +1,8 @@
+.env
+__pycache__/
+*.pyc
+db/*.db
+db/job_ids.json
+db/latest_run.json
+db/scenario_runs.json
+.DS_Store
