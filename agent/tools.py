@@ -20,7 +20,13 @@ def sp_token():
         data={"grant_type":"client_credentials","client_id":os.environ["AZURE_CLIENT_ID"],
               "client_secret":os.environ["AZURE_CLIENT_SECRET"],
               "resource":"2ff814a6-3304-4ab8-85cb-cd0e6f879c1d"}, timeout=10)
-    return r.json()["access_token"]
+    try:
+        d = r.json()
+    except Exception:
+        raise RuntimeError(f"sp_token: respuesta vacía ({r.status_code}): {r.text[:200]}")
+    if "access_token" not in d:
+        raise RuntimeError(f"sp_token error: {d.get('error_description', d)}")
+    return d["access_token"]
 
 def db():
     c = sqlite3.connect(DB_PATH)
@@ -73,17 +79,7 @@ def get_run_logs(run_id: str) -> dict:
     logs = q("SELECT * FROM error_logs WHERE run_id = ?", (run_id,))
 
     if not run:
-        # Intentar con Databricks API (run real)
-        try:
-            token = sp_token()
-            r = requests.get(f"{ADB}/api/2.0/jobs/runs/get-output?run_id={run_id}",
-                headers={"Authorization": f"Bearer {token}"}, timeout=15)
-            d = r.json()
-            error = d.get("error", d.get("notebook_output", {}).get("result", "Sin output"))
-            return {"run_id": run_id, "source": "databricks_api", "error_output": error,
-                    "state": d.get("metadata", {}).get("state", {}).get("result_state", "?")}
-        except Exception as e:
-            return {"error": f"Run {run_id} no encontrado: {e}"}
+        return {"error": f"Run {run_id} no encontrado en el historial"}
 
     return {
         "run": dict(run[0]),
@@ -195,7 +191,8 @@ def retry_pipeline(pipeline_name: str, cluster_size: str = None) -> dict:
     if not job_id:
         return {"error": f"Job ID no encontrado para {pipeline_name}"}
 
-    token = sp_token()
+    token = sp_token()  # SP ahora tiene allow-cluster-create + workspace-access
+
     payload = {"job_id": job_id, "notebook_params": {"scenario": "success"}}
 
     if cluster_size:
@@ -258,6 +255,83 @@ def log_incident(pipeline_name: str, run_id: str, error_type: str,
          datetime.now().isoformat(), None))
     return {"incident_id": incident_id, "status": "LOGGED",
             "message": f"Incidente {incident_id} registrado en Delta"}
+
+
+POLICY_FILE = Path(__file__).parent.parent / "db" / "remediation_policy.json"
+
+def get_remediation_policy(error_type: str = None) -> dict:
+    """Consulta la política de auto-remediación. Si error_type se omite, retorna toda la tabla.
+    Úsala ANTES de ejecutar cualquier acción correctiva para saber si el agente tiene autorización."""
+    policy = json.loads(POLICY_FILE.read_text())["policies"]
+    if error_type:
+        p = policy.get(error_type.upper(), policy.get("UNKNOWN"))
+        return {
+            "error_type":       error_type.upper(),
+            "auto_remediate":   p["auto_remediate"],
+            "action":           p["action"],
+            "action_params":    p.get("action_params", {}),
+            "max_retries":      p.get("max_retries", 0),
+            "validate_after_sec": p.get("validate_after_sec"),
+            "rationale":        p["rationale"],
+            "authorized":       p["auto_remediate"],
+        }
+    # Retornar resumen de toda la tabla
+    return {
+        "policies": {
+            k: {"auto_remediate": v["auto_remediate"], "action": v["action"], "rationale": v["rationale"]}
+            for k, v in policy.items()
+        },
+        "auto_remediation_enabled": [k for k, v in policy.items() if v["auto_remediate"]],
+        "human_required":           [k for k, v in policy.items() if not v["auto_remediate"]],
+    }
+
+
+def get_run_status(run_id: str) -> dict:
+    """Consulta el estado actual de un run en Databricks. Úsalo después de retry_pipeline para validar si el relaunch funcionó."""
+    try:
+        token = sp_token()
+        r = requests.get(
+            f"{ADB}/api/2.0/jobs/runs/get",
+            headers={"Authorization": f"Bearer {token}"},
+            params={"run_id": run_id},
+            timeout=15
+        )
+        d = r.json()
+
+        if "error_code" in d:
+            return {"error": d.get("message", "Error consultando Databricks"), "run_id": run_id}
+
+        state = d.get("state", {})
+        lifecycle = state.get("life_cycle_state", "UNKNOWN")   # PENDING, RUNNING, TERMINATED, ...
+        result    = state.get("result_state", None)             # SUCCESS, FAILED, TIMEDOUT, CANCELED
+
+        # Extraer métricas si terminó
+        start_ms  = d.get("start_time", 0)
+        end_ms    = d.get("end_time", 0)
+        duration  = round((end_ms - start_ms) / 1000) if end_ms and start_ms else None
+        error_msg = state.get("state_message", None)
+
+        status_map = {
+            ("TERMINATED", "SUCCESS"): "✅ SUCCEEDED",
+            ("TERMINATED", "FAILED"):  "❌ FAILED",
+            ("TERMINATED", "TIMEDOUT"):"⏱️ TIMEDOUT",
+            ("TERMINATED", "CANCELED"):"🚫 CANCELED",
+        }
+        friendly = status_map.get((lifecycle, result), f"⏳ {lifecycle}")
+
+        return {
+            "run_id":       run_id,
+            "status":       friendly,
+            "lifecycle":    lifecycle,
+            "result_state": result,
+            "duration_sec": duration,
+            "error_message": error_msg,
+            "url":          d.get("run_page_url"),
+            "still_running": lifecycle in ("PENDING", "RUNNING", "TERMINATING"),
+            "succeeded":    result == "SUCCESS",
+        }
+    except Exception as e:
+        return {"error": str(e), "run_id": run_id}
 
 
 def get_incident_summary(days: int = 7) -> dict:
@@ -344,6 +418,16 @@ TOOL_DEFINITIONS = [
             "diagnosis_text":{"type":"string"},
             "resolution":{"type":"string","enum":["PENDING","AUTO_RESOLVED","ESCALATED","MONITORING"]}},"required":["pipeline_name","run_id","error_type","root_cause","action_taken","diagnosis_text"]}}},
     {"type":"function","function":{
+        "name":"get_remediation_policy",
+        "description":"Consulta la política de auto-remediación por tipo de error. Llámala ANTES de ejecutar retry_pipeline u otra acción correctiva para verificar si estás autorizado a actuar automáticamente.",
+        "parameters":{"type":"object","properties":{
+            "error_type":{"type":"string","enum":["OUT_OF_MEMORY","SCHEMA_DRIFT","UPSTREAM_EMPTY","DQ_SILENT","TIMEOUT","PERMISSION_ERROR","UNKNOWN"],"description":"Tipo de error a consultar. Omitir para ver toda la tabla."}},"required":[]}}},
+    {"type":"function","function":{
+        "name":"get_run_status",
+        "description":"Consulta el estado actual de un run en Databricks. Úsalo después de retry_pipeline para saber si el relaunch fue exitoso (SUCCEEDED/FAILED/RUNNING).",
+        "parameters":{"type":"object","properties":{
+            "run_id":{"type":"string","description":"ID numérico del run devuelto por retry_pipeline"}},"required":["run_id"]}}},
+    {"type":"function","function":{
         "name":"get_incident_summary",
         "description":"Resumen de incidentes para el supervisor: totales, por tipo, pipeline más problemático.",
         "parameters":{"type":"object","properties":{
@@ -351,12 +435,14 @@ TOOL_DEFINITIONS = [
 ]
 
 TOOL_MAP = {
+    "get_remediation_policy":  get_remediation_policy,
     "list_pipeline_runs":      list_pipeline_runs,
     "get_run_logs":            get_run_logs,
     "get_run_metrics":         get_run_metrics,
     "check_upstream_tables":   check_upstream_tables,
     "get_data_quality_report": get_data_quality_report,
     "retry_pipeline":          retry_pipeline,
+    "get_run_status":          get_run_status,
     "create_github_issue":     create_github_issue,
     "log_incident":            log_incident,
     "get_incident_summary":    get_incident_summary,
