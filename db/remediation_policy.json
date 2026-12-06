@@ -1,0 +1,69 @@
+{
+  "_comment": "Política de auto-remediación por tipo de error. Editable sin redesplegar el agente.",
+  "_version": "1.0",
+  "policies": {
+    "OUT_OF_MEMORY": {
+      "auto_remediate": true,
+      "action": "retry_with_larger_cluster",
+      "action_params": { "cluster_size": "4X-Small" },
+      "validate_after_sec": 60,
+      "max_retries": 2,
+      "notify_on_action": true,
+      "rationale": "Error determinístico resolvible aumentando recursos. Bajo riesgo de datos corruptos."
+    },
+    "SCHEMA_DRIFT": {
+      "auto_remediate": false,
+      "action": "github_issue",
+      "action_params": { "labels": ["bug", "schema-drift", "pipeline-doctor"] },
+      "validate_after_sec": null,
+      "max_retries": 0,
+      "notify_on_action": true,
+      "rationale": "Requiere cambio de código. Relanzar sin fix produce el mismo error. Escalar a ingeniería."
+    },
+    "UPSTREAM_EMPTY": {
+      "auto_remediate": false,
+      "action": "notify_only",
+      "action_params": {},
+      "validate_after_sec": null,
+      "max_retries": 0,
+      "notify_on_action": true,
+      "rationale": "El problema está en el pipeline upstream. Relanzar el downstream es inútil hasta que el upstream se resuelva."
+    },
+    "DQ_SILENT": {
+      "auto_remediate": false,
+      "action": "github_issue",
+      "action_params": { "labels": ["bug", "data-quality", "pipeline-doctor"] },
+      "validate_after_sec": null,
+      "max_retries": 0,
+      "notify_on_action": true,
+      "rationale": "Datos sucios que pasan validaciones. Requiere revisión humana de reglas DQ y posible rollback."
+    },
+    "TIMEOUT": {
+      "auto_remediate": true,
+      "action": "retry_pipeline",
+      "action_params": {},
+      "validate_after_sec": 120,
+      "max_retries": 1,
+      "notify_on_action": true,
+      "rationale": "Puede ser transitorio. Un retry sin cambios suele resolverlo."
+    },
+    "PERMISSION_ERROR": {
+      "auto_remediate": false,
+      "action": "notify_only",
+      "action_params": {},
+      "validate_after_sec": null,
+      "max_retries": 0,
+      "notify_on_action": true,
+      "rationale": "Requiere intervención de admin. El agente no puede auto-modificar permisos."
+    },
+    "UNKNOWN": {
+      "auto_remediate": false,
+      "action": "notify_only",
+      "action_params": {},
+      "validate_after_sec": null,
+      "max_retries": 0,
+      "notify_on_action": true,
+      "rationale": "Error no clasificado. Requiere diagnóstico humano antes de cualquier acción."
+    }
+  }
+}
